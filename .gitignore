@@ -57,3 +57,6 @@ Thumbs.db
 *.db
 *.sqlite
 *.sqlite3
+
+frontend/AGENTS.md
+frontend/CLAUDE.md

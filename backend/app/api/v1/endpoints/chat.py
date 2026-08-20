@@ -81,7 +81,7 @@ async def chat(
                 FROM vector_search v
                 FULL OUTER JOIN keyword_search k ON v.id = k.id
             )
-            SELECT c.id, c.text_content, c.page_number, c.section, d.filename, d.id as document_id, r.rrf_score
+            SELECT c.id, c.text_content, c.page_number, c.section, c.metadata, d.filename, d.id as document_id, r.rrf_score
             FROM rrf r
             JOIN document_chunks c ON r.id = c.id
             JOIN documents d ON c.document_id = d.id
@@ -95,18 +95,152 @@ async def chat(
             "top_k": settings.TOP_K
         })
         
-        candidates = []
+        raw_candidates = []
+        table_ids = set()
+        
         for row in result:
-            candidates.append({
+            meta = row.metadata or {}
+            tid = meta.get("table_id")
+            if tid:
+                table_ids.add(tid)
+                
+            raw_candidates.append({
                 "chunk_id": str(row.id),
                 "text": row.text_content,
                 "page_number": row.page_number,
                 "section": row.section,
                 "document_name": row.filename,
                 "document_id": str(row.document_id),
-                "vector_score": row.rrf_score
+                "vector_score": row.rrf_score,
+                "table_id": tid
             })
+            
+        # Small-to-Big Retrieval for tables
+        candidates = []
+        seen_tables = set()
+        
+        if table_ids:
+            # Fetch all rows for these tables
+            t_sql = text("""
+                SELECT c.id, c.text_content, c.page_number, c.section, c.metadata, d.filename, d.id as document_id
+                FROM document_chunks c
+                JOIN documents d ON c.document_id = d.id
+                WHERE c.metadata->>'table_id' = ANY(:table_ids)
+                ORDER BY c.page_number, c.id
+            """)
+            t_result = await db.execute(t_sql, {"table_ids": list(table_ids)})
+            
+            table_groups = {}
+            for row in t_result:
+                tid = row.metadata.get("table_id")
+                if tid not in table_groups:
+                    table_groups[tid] = {
+                        "chunk_id": f"table_{tid}",
+                        "text_parts": [],
+                        "page_number": row.page_number,
+                        "section": row.section,
+                        "document_name": row.filename,
+                        "document_id": str(row.document_id),
+                        "vector_score": 0.0 # Will be maxed below
+                    }
+                table_groups[tid]["text_parts"].append(row.text_content)
+                
+            for c in raw_candidates:
+                tid = c.get("table_id")
+                if tid:
+                    if tid not in seen_tables:
+                        seen_tables.add(tid)
+                        grp = table_groups[tid]
+                        # Create the composite context
+                        grp["text"] = "TABLE DATA (COMPLETE):\n" + "\n".join(grp["text_parts"])
+                        grp["vector_score"] = c["vector_score"] # inherit score of best chunk
+                        candidates.append(grp)
+                else:
+                    candidates.append(c)
+        else:
+            candidates = raw_candidates
+            
+        # Entity Extraction & Targeted Retrieval
         t_retrieval_end = time.perf_counter()
+        
+        # 1. Extract requested entities
+        KNOWN_ENTITIES = ["CSE", "ECE", "MECH", "EEE", "CIVIL", "IT", "CSBS", "AI&DS", "BME", "MCT", "CCE"]
+        requested_entities = []
+        for ent in KNOWN_ENTITIES:
+            if re.search(r'\b' + re.escape(ent) + r'\b', query, re.IGNORECASE):
+                requested_entities.append(ent)
+        
+        # 2. Check coverage in candidates
+        retrieved_entities = set()
+        for c in candidates:
+            for ent in requested_entities:
+                if re.search(r"\b" + re.escape(ent) + r"\b", c["text"], re.IGNORECASE):
+                    retrieved_entities.add(ent)
+                    
+        # 3. Targeted Retrieval for missing entities
+        missing_entities = [ent for ent in requested_entities if ent not in retrieved_entities]
+        if missing_entities:
+            targeted_query = " | ".join(missing_entities)
+            targeted_sql = text("""
+                SELECT c.id, c.text_content, c.page_number, c.section, c.metadata, d.filename, d.id as document_id
+                FROM document_chunks c
+                JOIN documents d ON c.document_id = d.id
+                WHERE d.is_active = true 
+                  AND to_tsvector('english', c.text_content) @@ to_tsquery('english', :query)
+                LIMIT 3
+            """)
+            t_res = await db.execute(targeted_sql, {"query": targeted_query})
+            for row in t_res:
+                meta = row.metadata or {}
+                tid = meta.get("table_id")
+                
+                # If it's a table chunk we haven't seen, we should ideally expand it, but for simplicity we can just add it
+                if tid and tid not in seen_tables:
+                    # Fetch full table
+                    exp_sql = text("""
+                        SELECT c.id, c.text_content, c.page_number, c.section, c.metadata, d.filename, d.id as document_id
+                        FROM document_chunks c
+                        JOIN documents d ON c.document_id = d.id
+                        WHERE c.metadata->>'table_id' = :tid
+                        ORDER BY c.page_number, c.id
+                    """)
+                    exp_res = await db.execute(exp_sql, {"tid": tid})
+                    parts = []
+                    for erow in exp_res:
+                        parts.append(erow.text_content)
+                    if parts:
+                        candidates.append({
+                            "chunk_id": f"table_{tid}",
+                            "text": "TABLE DATA (COMPLETE):\n" + "\n".join(parts),
+                            "page_number": row.page_number,
+                            "section": row.section,
+                            "document_name": row.filename,
+                            "document_id": str(row.document_id),
+                            "vector_score": 0.5,
+                            "table_id": tid
+                        })
+                        seen_tables.add(tid)
+                elif not tid:
+                    candidates.append({
+                        "chunk_id": str(row.id),
+                        "text": row.text_content,
+                        "page_number": row.page_number,
+                        "section": row.section,
+                        "document_name": row.filename,
+                        "document_id": str(row.document_id),
+                        "vector_score": 0.5
+                    })
+                    
+        # Recalculate coverage after targeted retrieval
+        final_retrieved_entities = set()
+        for c in candidates:
+            for ent in requested_entities:
+                if re.search(r'\b' + re.escape(ent) + r'\b', c["text"], re.IGNORECASE):
+                    final_retrieved_entities.add(ent)
+        
+        coverage_percent = 0.0
+        if requested_entities:
+            coverage_percent = len(final_retrieved_entities) / len(requested_entities) * 100.0
             
         # Reranking with relevance threshold applied inside the service
         t_rerank_start = time.perf_counter()
@@ -160,6 +294,8 @@ async def chat(
                 is_answerable=grounded,
                 is_refusal=not grounded,
                 refusal_reason="Context insufficient" if not grounded else None,
+                requested_entities=requested_entities,
+                entity_coverage_percent=coverage_percent,
                 retrieved_chunk_count=len(candidates),
                 final_chunk_count=len(sources),
                 response_time_ms=(t_end - t_start) * 1000,
@@ -176,12 +312,19 @@ async def chat(
             
             # Log retrieved candidates
             for idx, c in enumerate(candidates):
+                cid_str = c["chunk_id"]
+                try:
+                    cid_uuid = uuid.UUID(cid_str) if not cid_str.startswith("table_") else None
+                except:
+                    cid_uuid = None
+                    
                 r_log = RetrievalLog(
                     query_log_id=q_log.id,
-                    chunk_id=uuid.UUID(c["chunk_id"]),
+                    chunk_id=cid_uuid,
                     document_id=uuid.UUID(c["document_id"]),
                     document_filename=c["document_name"],
                     page_number=c["page_number"],
+                    table_id=c.get("table_id"),
                     vector_score=c.get("vector_score"),
                     reranker_score=rerank_scores.get(c["chunk_id"]),
                     retrieval_rank=idx + 1,

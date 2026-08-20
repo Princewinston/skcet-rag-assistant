@@ -132,12 +132,23 @@ async def process_document(doc_id, filename, file_bytes: bytes, db: AsyncSession
         chunker = SemanticChunker()
         chunks = []
         for page in pages:
-            page_chunks = chunker.chunk_text(page["text"])
-            for text_chunk in page_chunks:
-                chunks.append({
-                    "page_number": page["page_number"],
-                    "text": text_chunk
-                })
+            if page.get("text"):
+                page_chunks = chunker.chunk_text(page["text"])
+                for text_chunk in page_chunks:
+                    chunks.append({
+                        "page_number": page["page_number"],
+                        "text": text_chunk,
+                        "metadata": {}
+                    })
+            for tbl in page.get("tables", []):
+                tbl_chunks = chunker.chunk_text(tbl["text"])
+                for text_chunk in tbl_chunks:
+                    enhanced_text = f"{text_chunk.strip()}\nSource: {filename}\nPage: {page['page_number']}"
+                    chunks.append({
+                        "page_number": page["page_number"],
+                        "text": enhanced_text,
+                        "metadata": {"table_id": tbl["table_id"]}
+                    })
                 
         # 3. Embed
         texts_to_embed = [c["text"] for c in chunks]
@@ -150,7 +161,8 @@ async def process_document(doc_id, filename, file_bytes: bytes, db: AsyncSession
                 document_id=doc_id,
                 page_number=chunk["page_number"],
                 text_content=chunk["text"],
-                embedding=embeddings[i]
+                embedding=embeddings[i],
+                metadata_=chunk["metadata"]
             )
             db_chunks.append(db_chunk)
             

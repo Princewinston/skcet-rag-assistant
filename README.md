@@ -42,16 +42,26 @@ graph TD
     User([User Question]) --> Front[Next.js Frontend]
     Front --> API[FastAPI Backend]
     
+    subgraph Document Processing
+        PDF[PDF Upload] --> Parse[Text & Table Extraction]
+        Parse --> Structured[Structured Table Representation]
+        Structured --> Metadata[Metadata & Semantic Chunking]
+        Metadata --> DocEmbed[bge-small-en Embedding]
+        DocEmbed --> PG[(PostgreSQL + pgvector)]
+    end
+    
     subgraph Query Processing
         API --> Embed[bge-small-en Embedding]
-        Embed --> PG[(PostgreSQL)]
+        Embed --> PG
         
         subgraph Hybrid Retrieval
-            PG -->|Vector Search pgvector| RRF[RRF Fusion]
+            PG -->|Vector Search| RRF[RRF Fusion]
             PG -->|Keyword Search| RRF
+            PG -->|Targeted Entity Fallback| RRF
         end
         
-        RRF --> Cross[CrossEncoder Reranking]
+        RRF --> S2B[Small-to-Big Aggregation]
+        S2B --> Cross[CrossEncoder Reranking]
     end
     
     Cross -->|Top Context Chunks| LLM[Groq API]
@@ -291,6 +301,7 @@ If migrations fail, ensure you have executed `CREATE EXTENSION vector;` inside y
 - [x] Hybrid retrieval (Vector + Keyword)
 - [x] Reciprocal Rank Fusion (RRF)
 - [x] CrossEncoder reranking
+- [x] Table-Aware structured parsing & Small-to-Big Retrieval
 - [x] Page-level source citations
 - [x] Dynamic document CMS with cascading deletion
 - [x] Query telemetry & latency analytics

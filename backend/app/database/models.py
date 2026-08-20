@@ -48,6 +48,12 @@ class QueryLog(Base):
     is_refusal = Column(Boolean, nullable=True)
     refusal_reason = Column(Text, nullable=True)
     
+    # Metadata Logging
+    requested_entities = Column(JSONB, nullable=True)
+    detected_category = Column(String, nullable=True)
+    detected_metric = Column(String, nullable=True)
+    entity_coverage_percent = Column(Float, nullable=True)
+    
     retrieved_chunk_count = Column(Integer, default=0)
     final_chunk_count = Column(Integer, default=0)
     
@@ -71,11 +77,16 @@ class RetrievalLog(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     query_log_id = Column(UUID(as_uuid=True), ForeignKey("rag_query_logs.id"), nullable=False)
     
+    # Allowed to be null because composite table chunks don't map to a single UUID
     chunk_id = Column(UUID(as_uuid=True), ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True)
     document_id = Column(UUID(as_uuid=True), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
     
     document_filename = Column(String, nullable=True)
     page_number = Column(Integer, nullable=True)
+    
+    # Debug
+    table_id = Column(String, nullable=True)
+    branch_id = Column(String, nullable=True)
     
     vector_score = Column(Float, nullable=True)
     reranker_score = Column(Float, nullable=True)
