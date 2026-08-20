@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     
     # Groq
     GROQ_API_KEY: str
-    GROQ_MODEL: str = "llama3-8b-8192" # Kept configurable via .env
+    GROQ_MODEL: str = "openai/gpt-oss-120b" # Kept configurable via .env
     
     # Security
     JWT_SECRET: str
