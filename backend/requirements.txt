@@ -10,12 +10,12 @@ pydantic-settings
 python-multipart
 groq
 sentence-transformers
-PyMuPDF
+pdfplumber
 easyocr
 python-docx
 pytest
 pytest-asyncio
 httpx
 python-dotenv
-pdfplumber
 pandas
+tiktoken

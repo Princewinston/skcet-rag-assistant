@@ -1,3 +1,6 @@
+import os
+import tempfile
+import uuid
 import io
 import fitz  # PyMuPDF
 import docx
@@ -160,8 +163,88 @@ class DocumentParser:
             logging.warning(f"pdfplumber table extraction failed: {e}")
             return [], []
 
+
+    @staticmethod
+    def _parse_pdf_docling(file_bytes: bytes) -> list[dict]:
+        try:
+            from docling.document_converter import DocumentConverter
+            import logging
+            
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                tmp.write(file_bytes)
+                tmp_path = tmp.name
+                
+            try:
+                conv = DocumentConverter()
+                res = conv.convert(tmp_path)
+                doc = res.document
+                
+                pages = {}
+                for i in range(1, len(doc.pages) + 1):
+                    pages[i] = {'page_number': i, 'text': '', 'tables': []}
+                    
+                for t in getattr(doc, 'texts', []):
+                    prov = t.prov[0] if getattr(t, 'prov', []) else None
+                    page_no = prov.page_no if prov else 1
+                    if page_no in pages:
+                        pages[page_no]['text'] += t.text + '\n\n'
+                        
+                for tab in getattr(doc, 'tables', []):
+                    prov = tab.prov[0] if getattr(tab, 'prov', []) else None
+                    page_no = prov.page_no if prov else 1
+                    if page_no in pages:
+                        pages[page_no]['tables'].append({
+                            'table_id': str(uuid.uuid4()),
+                            'text': tab.export_to_markdown(doc=doc)
+                        })
+                        
+                # Filter out empty pages
+                result = []
+                for p_num in sorted(pages.keys()):
+                    p = pages[p_num]
+                    p['text'] = p['text'].strip()
+                    if p['text'] or p['tables']:
+                        result.append(p)
+                return result
+            finally:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+        except Exception as e:
+            import logging
+            logging.warning(f"Docling parser failed: {e}")
+            return []
+
     @staticmethod
     def parse_pdf(file_bytes: bytes) -> list[dict]:
+        import logging
+        logging.info("Attempting structured parsing with Docling...")
+        
+        pages = DocumentParser._parse_pdf_docling(file_bytes)
+        
+        # EXPERIMENTAL: Replace Docling's tables with pdfplumber's markdown tables
+        # because Docling's vision models often misalign complex 6-column spanning tables (like Academic Calendars).
+        from app.ingestion.pdf_tables import _extract_tables_as_markdown
+        plumber_tables = _extract_tables_as_markdown(file_bytes)
+        
+        for p in pages:
+            page_num = p.get('page_number', 1)
+            if page_num in plumber_tables and plumber_tables[page_num]:
+                p['tables'] = plumber_tables[page_num]
+        
+        total_text_len = sum(len(p.get('text', '')) for p in pages)
+        total_tables = sum(len(p.get('tables', [])) for p in pages)
+        
+        # If Docling successfully extracted structural data, use it.
+        # Otherwise, if it's a scanned PDF or Docling failed, fallback to OCR/PyMuPDF
+        if total_text_len > 100 or total_tables > 0:
+            logging.info("Docling parsed successfully (tables enhanced with pdfplumber).")
+            return pages
+            
+        logging.warning("Docling returned insufficient data. Falling back to PyMuPDF + OCR.")
+        return DocumentParser._parse_pdf_fallback(file_bytes)
+
+    @staticmethod
+    def _parse_pdf_fallback(file_bytes: bytes) -> list[dict]:
         """
         Parses a PDF file and returns a list of pages with text.
         Extracts tables into semantic sentences and isolates them from normal text.

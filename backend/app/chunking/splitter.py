@@ -1,48 +1,204 @@
 import re
+import tiktoken
+import logging
 
-class SemanticChunker:
-    def __init__(self, max_chunk_size=1000, overlap=200):
+class StructureAwareChunker:
+    def __init__(self, max_chunk_size=512, overlap=64, min_chunk_size=50):
         self.max_chunk_size = max_chunk_size
         self.overlap = overlap
+        self.min_chunk_size = min_chunk_size
+        try:
+            # Tokenizer approximation standard for LLMs
+            self.tokenizer = tiktoken.get_encoding("cl100k_base")
+        except Exception:
+            self.tokenizer = None
 
-    def chunk_text(self, text: str) -> list[str]:
+    def count_tokens(self, text: str) -> int:
+        if self.tokenizer:
+            return len(self.tokenizer.encode(text, disallowed_special=()))
+        return len(text) // 4
+
+    def chunk_document(self, pages: list[dict], filename: str) -> list[dict]:
         """
-        Splits text by paragraphs first, then falls back to sentences if a paragraph
-        is too long, avoiding splitting words.
+        Takes the full document (list of pages with text and tables) and chunks it
+        intelligently, preserving structural hierarchy, headings, and metadata.
+        Inspired by RAGFlow naive/paper structure-aware splitting.
         """
-        paragraphs = re.split(r'\n\s*\n', text)
         chunks = []
-        current_chunk = ""
-
-        for para in paragraphs:
-            para = para.strip()
-            if not para:
-                continue
-
-            if len(current_chunk) + len(para) <= self.max_chunk_size:
-                current_chunk += ("\n\n" + para) if current_chunk else para
-            else:
-                if current_chunk:
-                    chunks.append(current_chunk.strip())
+        blocks = []
+        
+        current_h1 = ""
+        current_h2 = ""
+        current_h3 = ""
+        
+        # 1. Flatten document into logical sequential blocks
+        for page in pages:
+            page_num = page.get("page_number", 1)
+            text = page.get("text", "")
+            
+            raw_blocks = re.split(r'\n\s*\n', text)
+            for rb in raw_blocks:
+                rb = rb.strip()
+                if not rb:
+                    continue
                 
-                if len(para) > self.max_chunk_size:
-                    # If a single paragraph is too long, split by sentences
-                    sentences = re.split(r'(?<=[.!?])\s+', para)
-                    sub_chunk = ""
-                    for sentence in sentences:
-                        if len(sub_chunk) + len(sentence) <= self.max_chunk_size:
-                            sub_chunk += (" " + sentence) if sub_chunk else sentence
-                        else:
-                            if sub_chunk:
-                                chunks.append(sub_chunk.strip())
-                            sub_chunk = sentence
-                    current_chunk = sub_chunk
+                heading_match = re.match(r'^(#{1,6})\s+(.*)', rb)
+                if heading_match:
+                    level = len(heading_match.group(1))
+                    title = heading_match.group(2).strip()
+                    if level == 1:
+                        current_h1 = title
+                        current_h2 = ""
+                        current_h3 = ""
+                    elif level == 2:
+                        current_h2 = title
+                        current_h3 = ""
+                    elif level >= 3:
+                        current_h3 = title
+                        
+                blocks.append({
+                    "type": "heading" if heading_match else "text",
+                    "content": rb,
+                    "page_number": page_num,
+                    "h1": current_h1,
+                    "h2": current_h2,
+                    "h3": current_h3
+                })
+                
+            for tbl in page.get("tables", []):
+                blocks.append({
+                    "type": "table",
+                    "content": tbl["text"],
+                    "table_id": tbl["table_id"],
+                    "page_number": page_num,
+                    "h1": current_h1,
+                    "h2": current_h2,
+                    "h3": current_h3
+                })
+                
+        # 2. Group blocks into token-aware chunks respecting boundaries
+        current_chunk_blocks = []
+        current_tokens = 0
+        
+        def finalize_chunk():
+            nonlocal current_chunk_blocks, current_tokens
+            if not current_chunk_blocks:
+                return
+                
+            context_header = []
+            first_block = current_chunk_blocks[0]
+            if first_block["h1"]: context_header.append(first_block["h1"])
+            if first_block["h2"]: context_header.append(first_block["h2"])
+            if first_block["h3"]: context_header.append(first_block["h3"])
+            
+            context_str = ""
+            if context_header:
+                hierarchy = " > ".join(context_header)
+                if first_block["type"] != "heading" or first_block["content"].replace('#', '').strip() not in hierarchy:
+                    context_str = f"Context: {hierarchy}\n\n"
+                    
+            content_str = "\n\n".join([b["content"] for b in current_chunk_blocks])
+            full_text = context_str + content_str
+            
+            pages_in_chunk = [b["page_number"] for b in current_chunk_blocks]
+            primary_page = max(set(pages_in_chunk), key=pages_in_chunk.count) if pages_in_chunk else 1
+            
+            table_ids = [b["table_id"] for b in current_chunk_blocks if b["type"] == "table"]
+            
+            chunks.append({
+                "page_number": primary_page,
+                "text": full_text,
+                "metadata": {
+                    "document_name": filename,
+                    "heading_context": " > ".join(context_header),
+                    "chunk_type": "table" if table_ids else "text",
+                    "table_ids": table_ids
+                }
+            })
+            
+            # Simple overlap handling (keep last text block if small enough)
+            if self.overlap > 0 and len(current_chunk_blocks) > 1:
+                last_block = current_chunk_blocks[-1]
+                lb_tokens = self.count_tokens(last_block["content"])
+                if lb_tokens <= self.overlap and last_block["type"] == "text":
+                    current_chunk_blocks = [last_block]
+                    current_tokens = lb_tokens
                 else:
-                    current_chunk = para
+                    current_chunk_blocks = []
+                    current_tokens = 0
+            else:
+                current_chunk_blocks = []
+                current_tokens = 0
 
-        if current_chunk:
-            chunks.append(current_chunk.strip())
-
-        # Note: Implementing exact overlap logically across paragraphs can be complex,
-        # but this simple semantic paragraph/sentence fallback is often sufficient for RAG.
+        for block in blocks:
+            b_tokens = self.count_tokens(block["content"])
+            
+            if block["type"] == "table":
+                if current_chunk_blocks and current_tokens > 0:
+                    if len(current_chunk_blocks) == 1 and current_chunk_blocks[0]["type"] == "heading":
+                        pass
+                    else:
+                        finalize_chunk()
+                        
+                current_chunk_blocks.append(block)
+                current_tokens += b_tokens
+                finalize_chunk()
+                continue
+                
+            if b_tokens > self.max_chunk_size:
+                if current_chunk_blocks:
+                    finalize_chunk()
+                    
+                sentences = re.split(r'(?<=[.!?])\s+', block["content"])
+                sub_blocks = []
+                sub_tokens = 0
+                
+                for sentence in sentences:
+                    s_tokens = self.count_tokens(sentence)
+                    if sub_tokens + s_tokens > self.max_chunk_size and sub_blocks:
+                        chunks.append({
+                            "page_number": block["page_number"],
+                            "text": " ".join(sub_blocks),
+                            "metadata": {
+                                "document_name": filename,
+                                "heading_context": " > ".join(filter(None, [block["h1"], block["h2"], block["h3"]])),
+                                "chunk_type": "text_fragment"
+                            }
+                        })
+                        sub_blocks = [sentence]
+                        sub_tokens = s_tokens
+                    else:
+                        sub_blocks.append(sentence)
+                        sub_tokens += s_tokens
+                        
+                if sub_blocks:
+                    current_chunk_blocks = [{
+                        "type": "text",
+                        "content": " ".join(sub_blocks),
+                        "page_number": block["page_number"],
+                        "h1": block["h1"], "h2": block["h2"], "h3": block["h3"]
+                    }]
+                    current_tokens = sub_tokens
+                continue
+            
+            if current_tokens + b_tokens > self.max_chunk_size:
+                if len(current_chunk_blocks) == 1 and current_chunk_blocks[0]["type"] == "heading":
+                    current_chunk_blocks.append(block)
+                    current_tokens += b_tokens
+                else:
+                    finalize_chunk()
+                    current_chunk_blocks.append(block)
+                    current_tokens += b_tokens
+            else:
+                current_chunk_blocks.append(block)
+                current_tokens += b_tokens
+                
+        if current_chunk_blocks:
+            finalize_chunk()
+            
         return chunks
+
+# Keep SemanticChunker class alias to prevent breaking imports temporarily,
+# but route it to our new structural logic.
+class SemanticChunker(StructureAwareChunker):
+    pass

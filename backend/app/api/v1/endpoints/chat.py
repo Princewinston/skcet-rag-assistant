@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,8 +17,13 @@ import re
 
 router = APIRouter()
 
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
 class ChatRequest(BaseModel):
     question: str
+    history: list[ChatMessage] = []
 
 class Citation(BaseModel):
     document_id: str | None = None
@@ -42,15 +48,22 @@ async def chat(
     rate_limit: bool = Depends(verify_rate_limit)
 ):
     t_start = time.perf_counter()
+    logging.warning(f"CHAT_TRACE: Request received for query: '{request.question}'")
     if not request.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty")
         
     query = request.question
+    is_aggregation = any(w in query.lower() for w in ["total", "how many", "all", "list", "count", "average", "maximum"])
+    history_dicts = [h.model_dump() for h in request.history] if request.history else []
     
     try:
+        standalone_query = await GroqLLMService.contextualize_query(query, history_dicts)
+        logging.warning(f"CHAT_TRACE: Query contextualization complete. Contextualized: '{standalone_query}'. Time: {(time.perf_counter() - t_start)*1000:.1f}ms")
+        
         t_embed_start = time.perf_counter()
-        query_embedding = EmbeddingService.embed_text(query)
+        query_embedding = await EmbeddingService.embed_text_async(standalone_query)
         t_embed_end = time.perf_counter()
+        logging.warning(f"CHAT_TRACE: Embedding complete. Time: {(t_embed_end - t_embed_start)*1000:.1f}ms")
         
         # Hybrid search using RRF (Reciprocal Rank Fusion)
         t_retrieval_start = time.perf_counter()
@@ -162,6 +175,7 @@ async def chat(
             
         # Entity Extraction & Targeted Retrieval
         t_retrieval_end = time.perf_counter()
+        logging.warning(f"CHAT_TRACE: Retrieval complete. Retrieved {len(candidates)} candidates. Time: {(t_retrieval_end - t_retrieval_start)*1000:.1f}ms")
         
         # 1. Extract requested entities
         KNOWN_ENTITIES = ["CSE", "ECE", "MECH", "EEE", "CIVIL", "IT", "CSBS", "AI&DS", "BME", "MCT", "CCE"]
@@ -244,16 +258,23 @@ async def chat(
             
         # Reranking with relevance threshold applied inside the service
         t_rerank_start = time.perf_counter()
-        reranked = RerankingService.rerank(query, candidates, top_k=settings.RERANK_TOP_K)
+        reranked = await RerankingService.rerank_async(standalone_query, candidates, top_k=settings.RERANK_TOP_K)
         t_rerank_end = time.perf_counter()
+        logging.warning(f"CHAT_TRACE: Reranking complete. Kept {len(reranked)} candidates. Time: {(t_rerank_end - t_rerank_start)*1000:.1f}ms")
         
         # Build dictionary to lookup rerank scores easily
         rerank_scores = {c['chunk_id']: c.get('rerank_score') for c in reranked}
         
         # Generation
         t_llm_start = time.perf_counter()
-        answer, grounded, tokens = await GroqLLMService.generate_answer(query, reranked)
+        answer, grounded, tokens = await GroqLLMService.generate_answer(
+            query=standalone_query, 
+            context_chunks=reranked,
+            is_aggregation=is_aggregation,
+            history=history_dicts
+        )
         t_llm_end = time.perf_counter()
+        logging.warning(f"CHAT_TRACE: Generation complete. Time: {(t_llm_end - t_llm_start)*1000:.1f}ms")
         
         sources = []
         final_chunk_ids = set()
@@ -261,16 +282,17 @@ async def chat(
         if grounded:
             # Find all explicitly cited documents in the generated answer
             normalized_answer = answer.replace('\u202f', ' ')
-            cited_matches = re.findall(r'[\[【](.*?),\s*Page\s*(\d+)[\]】]', normalized_answer)
-            cited_keys = {f"{doc.strip()}_{page.strip()}" for doc, page in cited_matches}
+            cited_matches = re.findall(r'[\[【](\d+)[\]】]', normalized_answer)
+            cited_ids = {str(m) for m in cited_matches}
             
             seen = set()
-            for c in reranked:
+            for i, c in enumerate(reranked):
+                chunk_index = str(i + 1)
                 key = f"{c['document_name']}_{c['page_number']}"
-                is_cited = key in cited_keys
+                is_cited = chunk_index in cited_ids
                 is_highly_relevant = c.get('rerank_score', 0) > 2.0
                 
-                if key not in seen and (is_cited or (not cited_keys and is_highly_relevant)):
+                if key not in seen and (is_cited or (not cited_ids and is_highly_relevant)):
                     final_chunk_ids.add(c['chunk_id'])
                     source_url = f"http://localhost:8000/api/v1/admin/documents/{c['document_id']}/file#page={c['page_number']}"
                     sources.append(Citation(
@@ -285,6 +307,25 @@ async def chat(
                     seen.add(key)
         
         t_end = time.perf_counter()
+        
+        contextualization_ms = (t_embed_start - t_start) * 1000
+        embedding_ms = (t_embed_end - t_embed_start) * 1000
+        retrieval_ms = (t_retrieval_end - t_retrieval_start) * 1000
+        reranking_ms = (t_rerank_end - t_rerank_start) * 1000
+        generation_ms = (t_llm_end - t_llm_start) * 1000
+        total_ms = (t_end - t_start) * 1000
+        
+        logging.info(
+            f"CHAT_TIMING | total_ms={total_ms:.1f} | "
+            f"context_ms={contextualization_ms:.1f} | "
+            f"embed_ms={embedding_ms:.1f} | "
+            f"retrieval_ms={retrieval_ms:.1f} | "
+            f"rerank_ms={reranking_ms:.1f} | "
+            f"gen_ms={generation_ms:.1f} | "
+            f"cands={len(candidates)} | "
+            f"reranked={len(reranked)} | "
+            f"grounded={grounded}"
+        )
         
         # --- LOGGING ---
         try:
@@ -334,11 +375,10 @@ async def chat(
                 
             await db.commit()
         except Exception as log_err:
-            import logging
             logging.error(f"Failed to save analytics logs: {log_err}")
             await db.rollback()
         # --- END LOGGING ---
-                    
+        logging.warning(f"CHAT_TRACE: Response ready to return. Total time: {total_ms:.1f}ms")
         return ChatResponse(
             answer=answer,
             grounded=grounded,
@@ -346,7 +386,6 @@ async def chat(
         )
         
     except Exception as e:
-        import logging
         logging.error(f"Error in chat endpoint: {e}")
         if str(e) == "LLM_RATE_LIMIT":
             raise HTTPException(status_code=429, detail="The AI provider is currently rate limited. Please wait a few seconds and try again.")

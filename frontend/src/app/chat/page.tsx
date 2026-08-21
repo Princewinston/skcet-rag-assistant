@@ -51,13 +51,39 @@ export default function ChatPage() {
     setIsLoading(true);
 
     try {
-      const res = await fetch("http://localhost:8000/api/v1/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: userMessage.content }),
-      });
+      // Format history, exclude sources/error properties
+      const historyToSend = messages.map(m => ({
+        role: m.role,
+        content: m.content
+      }));
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 45000);
+
+      let res;
+      try {
+        res = await fetch("http://localhost:8000/api/v1/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ 
+            question: userMessage.content,
+            history: historyToSend
+          }),
+          signal: controller.signal
+        });
+      } catch (err: any) {
+        if (err.name === 'AbortError') {
+          throw new Error("Request timed out after 45 seconds.");
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeoutId);
+      }
 
       if (!res.ok) {
+        if (res.status === 429) {
+          throw new Error("Too many requests. Please wait a moment and try again.");
+        }
         throw new Error(`Server returned ${res.status}`);
       }
 

@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -124,35 +125,22 @@ async def process_document(doc_id, filename, file_bytes: bytes, db: AsyncSession
         # 1. Parse
         parser = DocumentParser()
         if filename.endswith(".pdf"):
-            pages = parser.parse_pdf(file_bytes)
+            pages = await asyncio.to_thread(parser.parse_pdf, file_bytes)
         else:
-            pages = parser.parse_docx(file_bytes)
+            pages = await asyncio.to_thread(parser.parse_docx, file_bytes)
             
-        # 2. Chunk
-        chunker = SemanticChunker()
-        chunks = []
-        for page in pages:
-            if page.get("text"):
-                page_chunks = chunker.chunk_text(page["text"])
-                for text_chunk in page_chunks:
-                    chunks.append({
-                        "page_number": page["page_number"],
-                        "text": text_chunk,
-                        "metadata": {}
-                    })
-            for tbl in page.get("tables", []):
-                tbl_chunks = chunker.chunk_text(tbl["text"])
-                for text_chunk in tbl_chunks:
-                    enhanced_text = f"{text_chunk.strip()}\nSource: {filename}\nPage: {page['page_number']}"
-                    chunks.append({
-                        "page_number": page["page_number"],
-                        "text": enhanced_text,
-                        "metadata": {"table_id": tbl["table_id"]}
-                    })
+        # 2. Chunk (Structure-Aware)
+        from app.core.config import settings
+        chunker = SemanticChunker(
+            max_chunk_size=getattr(settings, "CHUNK_SIZE", 512),
+            overlap=getattr(settings, "CHUNK_OVERLAP", 64),
+            min_chunk_size=getattr(settings, "MIN_CHUNK_SIZE", 50)
+        )
+        chunks = await asyncio.to_thread(chunker.chunk_document, pages, filename)
                 
         # 3. Embed
         texts_to_embed = [c["text"] for c in chunks]
-        embeddings = EmbeddingService.embed_documents(texts_to_embed)
+        embeddings = await EmbeddingService.embed_documents_async(texts_to_embed)
         
         # 4. Save to DB
         db_chunks = []
@@ -172,13 +160,15 @@ async def process_document(doc_id, filename, file_bytes: bytes, db: AsyncSession
         doc = await db.get(Document, doc_id)
         doc.status = "COMPLETED"
         await db.commit()
-        
     except Exception as e:
+        await db.rollback()
         doc = await db.get(Document, doc_id)
-        doc.status = "FAILED"
-        await db.commit()
+        if doc:
+            doc.status = "FAILED"
+            await db.commit()
         import logging
         logging.error(f"Failed to process document {doc_id}: {e}")
+
 
 @router.get("/{document_id}/file")
 async def get_document_file(document_id: str, db: AsyncSession = Depends(get_db)):
