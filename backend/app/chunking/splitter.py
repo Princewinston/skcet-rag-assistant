@@ -18,6 +18,32 @@ class StructureAwareChunker:
             return len(self.tokenizer.encode(text, disallowed_special=()))
         return len(text) // 4
 
+    def split_markdown_table(self, table_text: str, max_tokens: int) -> list[str]:
+        lines = table_text.strip().split('\n')
+        if len(lines) <= 4:
+            return [table_text]
+            
+        header_lines = lines[:2]
+        data_lines = lines[2:]
+        
+        chunks = []
+        current_lines = list(header_lines)
+        current_tokens = self.count_tokens('\n'.join(header_lines))
+        
+        for line in data_lines:
+            l_tokens = self.count_tokens(line)
+            if current_tokens + l_tokens > max_tokens and len(current_lines) > len(header_lines):
+                chunks.append('\n'.join(current_lines))
+                current_lines = list(header_lines)
+                current_tokens = self.count_tokens('\n'.join(header_lines))
+            current_lines.append(line)
+            current_tokens += l_tokens
+            
+        if len(current_lines) > len(header_lines):
+            chunks.append('\n'.join(current_lines))
+            
+        return chunks
+
     def chunk_document(self, pages: list[dict], filename: str) -> list[dict]:
         """
         Takes the full document (list of pages with text and tables) and chunks it
@@ -140,9 +166,18 @@ class StructureAwareChunker:
                     else:
                         finalize_chunk()
                         
-                current_chunk_blocks.append(block)
-                current_tokens += b_tokens
-                finalize_chunk()
+                if b_tokens > self.max_chunk_size:
+                    table_chunks = self.split_markdown_table(block["content"], self.max_chunk_size)
+                    for t_chunk in table_chunks:
+                        sub_block = block.copy()
+                        sub_block["content"] = t_chunk
+                        current_chunk_blocks = [sub_block]
+                        current_tokens = self.count_tokens(t_chunk)
+                        finalize_chunk()
+                else:
+                    current_chunk_blocks.append(block)
+                    current_tokens += b_tokens
+                    finalize_chunk()
                 continue
                 
             if b_tokens > self.max_chunk_size:

@@ -41,13 +41,17 @@ class GroqLLMService:
                         "model": settings.GROQ_MODEL,
                         "messages": messages,
                         "temperature": 0.0,
-                        "max_tokens": 128
+                        "max_tokens": 256
                     },
-                    timeout=10.0
+                    timeout=15.0
                 )
                 if resp.status_code == 429:
                     retry_after = resp.headers.get("retry-after")
-                    wait_time = float(retry_after) if retry_after and retry_after.isdigit() else 1.0
+                    try:
+                        wait_time = float(retry_after) if retry_after else 1.0
+                    except (ValueError, TypeError):
+                        wait_time = 1.0
+                        
                     if wait_time > 3.0:
                         logging.warning(f"Groq rate limit retry-after is too long ({wait_time}s) in contextualize_query. Skipping key.")
                         continue
@@ -55,7 +59,11 @@ class GroqLLMService:
                     continue
                 resp.raise_for_status()
                 data = resp.json()
-                standalone = data["choices"][0]["message"]["content"].strip()
+                
+                # Some reasoning models return content in a 'reasoning' field, handle stripping correctly
+                message = data["choices"][0]["message"]
+                standalone = message.get("content", "").strip()
+                
                 if standalone.startswith('"') and standalone.endswith('"'):
                     standalone = standalone[1:-1]
                 return standalone
@@ -75,18 +83,18 @@ class GroqLLMService:
             "Answer questions ONLY using the provided retrieved college documents.\n"
             "Never use outside/general knowledge to answer factual college questions.\n"
             "If the evidence does not contain the answer, you MUST explicitly state exactly: 'I could not find this information in the provided documents.'\n"
-            "CRITICAL DIRECTIVE ON FLATTENED CALENDARS AND DATES:\n"
-            "The documents contain flattened tables (like Academic Calendars) where many dates from different columns are merged onto one line without separators (e.g., '11 Tu 11 Th W13 IV Reopening Day ... 11 Sa 03.02.26').\n"
-            "RULE 1: YOU MUST NOT GUESS which date or weekday applies to an event if there are multiple dates or weekdays on the same line.\n"
-            "RULE 2: Do NOT infer or calculate a weekday from a date. Do NOT combine dates/weekdays from different columns.\n"
-            "RULE 3: If the reopening event is associated only with '11th', answer ONLY '11th'. Do NOT mention 'Tuesday', 'Thursday', or 'Monday'.\n"
-            "RULE 4: If asked which programs reopen on '03-02-26', you MUST state that the document evidence is ambiguous due to the table format, because '03.02.26' belongs to a different column (CIA dates) than the reopening day.\n"
-            "RULE 5: If the table row is ambiguous, you MUST refuse to guess and EXACTLY say: 'The document evidence is ambiguous due to the table format, so I cannot determine the exact reopening date from the provided documents.'\n"
+            "CRITICAL DIRECTIVE ON MARKDOWN TABLES AND DATES:\n"
+            "The documents contain complex Markdown tables (like Academic Calendars) with multiple columns representing different months or properties.\n"
+            "RULE 1: You must strictly align the data in a row with its corresponding column header (e.g., matching a date to 'April 2026'). Count the pipe '|' separators if necessary.\n"
+            "RULE 2: Do NOT infer or calculate a weekday from a date. Do NOT mix up dates or weekdays from different columns.\n"
+            "RULE 3: Only mention a weekday if the retrieved document evidence explicitly and unambiguously associates that weekday with the requested event.\n"
+            "RULE 4: If the table formatting makes it impossible to confidently align the column with the header, you MUST refuse to guess and EXACTLY say: 'The document evidence is ambiguous due to the table format...'\n"
             "Keep the answer clear, concise, and student-friendly.\n"
+            "DO NOT output any internal reasoning, thoughts, or <think> tags. ONLY output the final direct answer.\n"
             "When answering, you MUST cite the source using the exact format: [1], [2], etc., corresponding to the Chunk ID provided in the context blocks.\n"
         )
             
-        budget = 30000 if is_aggregation else 24000
+        budget = 8000 if is_aggregation else 4000
         client = cls.get_client()
         
         for attempt in range(2):
@@ -151,9 +159,9 @@ class GroqLLMService:
                             "model": settings.GROQ_MODEL,
                             "messages": messages,
                             "temperature": 0.0,
-                            "max_tokens": 1024
+                            "max_tokens": 2048
                         },
-                        timeout=45.0
+                        timeout=60.0
                     )
                     
                     if resp.status_code == 413:
@@ -161,7 +169,11 @@ class GroqLLMService:
                         
                     if resp.status_code == 429:
                         retry_after = resp.headers.get("retry-after")
-                        wait_time = float(retry_after) if retry_after and retry_after.isdigit() else 2.0 * (idx + 1)
+                        try:
+                            wait_time = float(retry_after) if retry_after else 2.0 * (idx + 1)
+                        except (ValueError, TypeError):
+                            wait_time = 2.0 * (idx + 1)
+                            
                         if wait_time <= 3.0:
                             await asyncio.sleep(wait_time)
                         else:
@@ -172,7 +184,8 @@ class GroqLLMService:
                     cls._current_key_index = key_idx
                     
                     data = resp.json()
-                    answer = data["choices"][0]["message"]["content"].strip()
+                    message = data["choices"][0]["message"]
+                    answer = message.get("content", "").strip()
                     usage = data.get("usage", {})
                     tokens = {
                         "input": usage.get("prompt_tokens"),
